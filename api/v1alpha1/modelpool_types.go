@@ -196,6 +196,14 @@ type ModelPoolStatus struct {
 	// +optional
 	PendingMember string `json:"pendingMember,omitempty"`
 
+	// PendingSince is when PendingMember was first recorded. The reconciler
+	// abandons a pending swap that has not produced a Ready member within
+	// spec.swapBudget plus a grace period, so a swap whose caller went away (a
+	// router restart, or a router that gave up at its own deadline) cannot hold
+	// the incumbent drained indefinitely.
+	// +optional
+	PendingSince *metav1.Time `json:"pendingSince,omitempty"`
+
 	// ResidentIdleSince is when the resident non-default member was first
 	// observed idle under the "reclaim" swap policy. It is cleared when the
 	// member serves a request again or when spec.default becomes resident, and

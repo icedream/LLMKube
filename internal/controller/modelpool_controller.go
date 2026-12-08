@@ -91,6 +91,16 @@ type ModelPoolReconciler struct {
 	// keyed by member name so swap ordering is deterministic without a live
 	// llama-server. Nil in production (the real /slots probe is used).
 	IdleCheck func(ctx context.Context, isvc *inferencev1alpha1.InferenceService) (bool, error)
+
+	// APIReader reads straight from the API server instead of the informer
+	// cache. The reconciler decides a swap from status.pendingMember, and a
+	// stale read of that field is not a nuisance here but a lost swap: a
+	// reconcile triggered by this reconciler's own replica write can run before
+	// the status write that recorded the intent reaches the cache, read no
+	// pending member and no activation (both replica counts are already zero),
+	// and hand the slot back to the incumbent. Set from mgr.GetAPIReader(); nil
+	// in tests, which then falls back to the cached client.
+	APIReader client.Reader
 }
 
 // +kubebuilder:rbac:groups=inference.llmkube.dev,resources=modelpools,verbs=get;list;watch;create;update;patch;delete
@@ -104,8 +114,19 @@ func (r *ModelPoolReconciler) Reconcile(ctx context.Context, req ctrl.Request) (
 	log := logf.FromContext(ctx)
 
 	pool := &inferencev1alpha1.ModelPool{}
-	if err := r.Get(ctx, req.NamespacedName, pool); err != nil {
+	if err := r.getPool(ctx, req.NamespacedName, pool); err != nil {
 		return ctrl.Result{}, client.IgnoreNotFound(err)
+	}
+
+	// A pending swap whose target never became Ready is abandoned before the
+	// owner is resolved, so the slot returns to the resident instead of the pool
+	// staying cold for a caller that is no longer there. See expireStalePending.
+	if err := r.expireStalePending(ctx, pool); err != nil {
+		if apierrors.IsConflict(err) {
+			//nolint:staticcheck // SA1019: keep the rate-limited retry on a write conflict; RequeueAfter would swap backoff for a fixed delay.
+			return ctrl.Result{Requeue: true}, nil
+		}
+		return ctrl.Result{}, err
 	}
 
 	// Resolve every member InferenceService. A missing reference is a spec
@@ -135,7 +156,9 @@ func (r *ModelPoolReconciler) Reconcile(ctx context.Context, req ctrl.Request) (
 	// Capture the status baseline before applyReclaimOwner mutates
 	// status.ResidentIdleSince. updateStatus patches with MergeFrom against this
 	// baseline; taken after the mutation it would diff the idle clock away, so
-	// the clock would never persist and the reclaim would never fire.
+	// the clock would never persist and the reclaim would never fire. The
+	// baseline is refreshed after each intermediate status write below so a
+	// later patch never carries a resourceVersion the server has moved past.
 	statusBefore := pool.DeepCopy()
 
 	// Reclaim policy: once the resident non-default member has been idle for
@@ -145,6 +168,25 @@ func (r *ModelPoolReconciler) Reconcile(ctx context.Context, req ctrl.Request) (
 	// keeps the reconciler polling idle state, which no InferenceService or Pod
 	// event would otherwise surface.
 	owner, reclaimRequeue := r.applyReclaimOwner(ctx, pool, members, owner)
+
+	// Commit the swap intent to status BEFORE any member's spec.replicas is
+	// written. Both writes are watch events, so the order decides the outcome:
+	// written the other way round, the reconcile triggered by the replica write
+	// can read a status without the pending member, find no activation either
+	// (this reconciler has just held the target at zero), and re-activate the
+	// incumbent underneath a swap that is still in flight. What that costs is a
+	// target Pod deleted a second after it was created, before the scheduler's
+	// retry can admit it, and a router holding requests for its whole swap
+	// budget against a swap this reconciler already cancelled.
+	if patched, err := r.recordSwapIntent(ctx, pool, statusBefore, owner, members[owner]); err != nil {
+		if apierrors.IsConflict(err) {
+			//nolint:staticcheck // SA1019: the requeue is rate-limited; a conflict means somebody moved the pool, so a fresh read is the fix.
+			return ctrl.Result{Requeue: true}, nil
+		}
+		return ctrl.Result{}, err
+	} else if patched {
+		statusBefore = pool.DeepCopy()
+	}
 
 	// Drain every non-owner. A non-owner that reports Ready could still be
 	// serving, so it is the incumbent being displaced: idle-gate it through
@@ -165,54 +207,13 @@ func (r *ModelPoolReconciler) Reconcile(ctx context.Context, req ctrl.Request) (
 	// termination (below) closes the reclaim-lag window where the scheduler
 	// could otherwise admit the owner before the incumbent's process is gone and
 	// briefly co-reside (OOM).
-	deferReason := ""
-	othersClear := true
-	for _, name := range memberNames(pool) {
-		if name == owner {
-			continue
-		}
-		isvc, ok := members[name]
-		if !ok {
-			continue
-		}
-		// One Pod list answers both questions below: a Terminating Pod counts as
-		// present for othersClear (its allocation is not released yet) and is
-		// not serving for the verdict.
-		pods, perr := r.memberPods(ctx, isvc)
-		if perr != nil {
-			return ctrl.Result{}, perr
-		}
-		if memberReady(isvc) {
-			switch r.memberIdleVerdict(ctx, isvc, pods) {
-			case idleVerdictIdle:
-			case idleVerdictBusy:
-				// Busy: let the in-flight request finish; do not unload.
-				deferReason = inferencev1alpha1.ReasonPodsBusy
-				othersClear = false
-				continue
-			default:
-				// Fail closed: keep the incumbent resident.
-				log.Info("member idleness unestablished; deferring swap", "member", name)
-				deferReason = inferencev1alpha1.ReasonIdleCheckFailed
-				othersClear = false
-				continue
-			}
-		}
-		if err := r.ensureReplicas(ctx, isvc, 0); err != nil {
-			if apierrors.IsConflict(err) {
-				// A member changed under this reconcile, most often the router
-				// activating it for a request. Start over with a fresh read
-				// instead of draining a member that was just asked for.
-				return ctrl.Result{Requeue: true}, nil
-			}
-			return ctrl.Result{}, err
-		}
-		if len(pods) > 0 {
-			// Incumbent scaled to zero but its Pods (and the GPU/unified-memory
-			// allocation) are not yet released; the owner must wait so the two
-			// never co-reside.
-			othersClear = false
-		}
+	deferReason, othersClear, conflict, err := r.drainNonOwners(ctx, pool, members, owner)
+	if err != nil {
+		return ctrl.Result{}, err
+	}
+	if conflict {
+		//nolint:staticcheck // SA1019: keep the rate-limited retry on a write conflict; RequeueAfter would swap backoff for a fixed delay.
+		return ctrl.Result{Requeue: true}, nil
 	}
 
 	// The owner is held at zero replicas until every incumbent's Pods are gone.
@@ -232,6 +233,7 @@ func (r *ModelPoolReconciler) Reconcile(ctx context.Context, req ctrl.Request) (
 		}
 		if err := r.ensureReplicas(ctx, members[owner], desired); err != nil {
 			if apierrors.IsConflict(err) {
+				//nolint:staticcheck // SA1019: keep the rate-limited retry on a write conflict; RequeueAfter would swap backoff for a fixed delay.
 				return ctrl.Result{Requeue: true}, nil
 			}
 			return ctrl.Result{}, err
@@ -259,6 +261,187 @@ func (r *ModelPoolReconciler) Reconcile(ctx context.Context, req ctrl.Request) (
 		return ctrl.Result{}, err
 	}
 	return result, nil
+}
+
+// drainNonOwners scales every member other than owner to zero and reports
+// whether their GPU allocations are fully released. deferReason is empty when
+// nothing held the drain back; conflict reports a member write that lost the
+// optimistic lock, which the caller answers with a fresh read rather than
+// draining a member the router had just asked for.
+func (r *ModelPoolReconciler) drainNonOwners(
+	ctx context.Context,
+	pool *inferencev1alpha1.ModelPool,
+	members map[string]*inferencev1alpha1.InferenceService,
+	owner string,
+) (deferReason string, othersClear bool, conflict bool, err error) {
+	log := logf.FromContext(ctx)
+	othersClear = true
+
+	for _, name := range memberNames(pool) {
+		if name == owner {
+			continue
+		}
+		isvc, ok := members[name]
+		if !ok {
+			continue
+		}
+		// One Pod list answers both questions below: a Terminating Pod counts as
+		// present for othersClear (its allocation is not released yet) and is
+		// not serving for the verdict.
+		pods, perr := r.memberPods(ctx, isvc)
+		if perr != nil {
+			return "", false, false, perr
+		}
+		if memberReady(isvc) {
+			switch r.memberIdleVerdict(ctx, isvc, pods) {
+			case idleVerdictIdle:
+			case idleVerdictBusy:
+				// Busy: let the in-flight request finish; do not unload.
+				deferReason = inferencev1alpha1.ReasonPodsBusy
+				othersClear = false
+				continue
+			default:
+				// Fail closed: keep the incumbent resident.
+				log.Info("member idleness unestablished; deferring swap", "member", name)
+				deferReason = inferencev1alpha1.ReasonIdleCheckFailed
+				othersClear = false
+				continue
+			}
+		}
+		if err := r.ensureReplicas(ctx, isvc, 0); err != nil {
+			if apierrors.IsConflict(err) {
+				// A member changed under this reconcile, most often the router
+				// activating it for a request. Start over with a fresh read
+				// instead of draining a member that was just asked for.
+				return deferReason, false, true, nil
+			}
+			return "", false, false, err
+		}
+		if len(pods) > 0 {
+			// Incumbent scaled to zero but its Pods (and the GPU/unified-memory
+			// allocation) are not yet released; the owner must wait so the two
+			// never co-reside.
+			othersClear = false
+		}
+	}
+	return deferReason, othersClear, false, nil
+}
+
+// getPool reads the ModelPool through the direct (uncached) reader when one is
+// configured. See the APIReader field for why this object, unlike the members,
+// must not come from the informer cache.
+func (r *ModelPoolReconciler) getPool(ctx context.Context, key types.NamespacedName, pool *inferencev1alpha1.ModelPool) error {
+	if r.APIReader != nil {
+		return r.APIReader.Get(ctx, key, pool)
+	}
+	return r.Get(ctx, key, pool)
+}
+
+const (
+	// defaultSwapBudget mirrors the CRD default for spec.swapBudget and guards a
+	// pool written directly through the API with the field unset.
+	defaultSwapBudget = 300 * time.Second
+
+	// swapBudgetGrace is added to spec.swapBudget before a pending swap is
+	// abandoned. The router gives up on that same budget and then scales the
+	// target back down, so the reconciler must not reclaim the slot at the very
+	// instant a load could still complete.
+	swapBudgetGrace = 30 * time.Second
+)
+
+// swapBudgetDuration is spec.swapBudget, or defaultSwapBudget when unset.
+func swapBudgetDuration(pool *inferencev1alpha1.ModelPool) time.Duration {
+	if pool.Spec.SwapBudget != nil && pool.Spec.SwapBudget.Duration > 0 {
+		return pool.Spec.SwapBudget.Duration
+	}
+	return defaultSwapBudget
+}
+
+// setPending records member as the pool's in-progress swap target. A new target
+// starts a fresh status.pendingSince clock; re-recording the target that is
+// already pending leaves the clock alone, so the swap budget is measured from
+// the start of the swap rather than from the latest reconcile. An empty member
+// clears both fields. It reports whether status changed.
+func setPending(pool *inferencev1alpha1.ModelPool, member string, now time.Time) bool {
+	if member == "" {
+		if pool.Status.PendingMember == "" && pool.Status.PendingSince == nil {
+			return false
+		}
+		pool.Status.PendingMember = ""
+		pool.Status.PendingSince = nil
+		return true
+	}
+	if pool.Status.PendingMember == member && pool.Status.PendingSince != nil {
+		return false
+	}
+	stamp := metav1.NewTime(now)
+	pool.Status.PendingMember = member
+	pool.Status.PendingSince = &stamp
+	return true
+}
+
+// recordSwapIntent commits the swap decision to the pool's status and reports
+// whether it patched. It runs before the reconciler writes any member's
+// spec.replicas, so the intent is already on the server when the reconcile
+// those replica writes trigger arrives: pendingMember is then the durable
+// signal that the slot is being handed to the target, independent of replica
+// counts this reconciler itself zeroes while the incumbent drains.
+func (r *ModelPoolReconciler) recordSwapIntent(
+	ctx context.Context,
+	pool *inferencev1alpha1.ModelPool,
+	before *inferencev1alpha1.ModelPool,
+	owner string,
+	isvc *inferencev1alpha1.InferenceService,
+) (bool, error) {
+	pending := ""
+	if owner != "" && !memberReady(isvc) {
+		pending = owner
+	}
+	if !setPending(pool, pending, time.Now()) {
+		return false, nil
+	}
+	if pending != "" {
+		pool.Status.Phase = inferencev1alpha1.ModelPoolPhaseSwapping
+	}
+	return true, r.Status().Patch(ctx, pool, client.MergeFrom(before))
+}
+
+// expireStalePending abandons a pending swap that has not produced a Ready
+// member within spec.swapBudget plus swapBudgetGrace. The pending member
+// outlives the client that asked for it: a router restart or a router that gave
+// up at its own deadline leaves no caller behind, and the router scales the
+// target back down while the reconciler would keep trying to load it. Without
+// this bound a member that can never become Ready would hold the incumbent
+// drained with nobody to serve. Clearing the pending hands the slot back to the
+// resident through the ordinary path on the next reconcile.
+func (r *ModelPoolReconciler) expireStalePending(ctx context.Context, pool *inferencev1alpha1.ModelPool) error {
+	pending := pool.Status.PendingMember
+	if pending == "" || pending == pool.Status.ResidentMember {
+		return nil
+	}
+	now := time.Now()
+	budget := swapBudgetDuration(pool) + swapBudgetGrace
+
+	since := pool.Status.PendingSince
+	if since == nil {
+		// Recorded by a version that did not stamp the clock: start it now rather
+		// than leaving the pending unbounded.
+		before := pool.DeepCopy()
+		stamp := metav1.NewTime(now)
+		pool.Status.PendingSince = &stamp
+		return r.Status().Patch(ctx, pool, client.MergeFrom(before))
+	}
+	if now.Sub(since.Time) < budget {
+		return nil
+	}
+
+	log := logf.FromContext(ctx)
+	log.Info("abandoning pending pool swap: no Ready target within the swap budget",
+		"pool", pool.Name, "pending", pending, "pendingSince", since.Time, "budget", budget.String())
+	before := pool.DeepCopy()
+	pool.Status.PendingMember = ""
+	pool.Status.PendingSince = nil
+	return r.Status().Patch(ctx, pool, client.MergeFrom(before))
 }
 
 // resolveMembers loads the member InferenceServices, returning the resolved set
@@ -643,23 +826,25 @@ func (r *ModelPoolReconciler) updateStatus(ctx context.Context, pool, before *in
 	pool.Status.Members = memberStatuses
 
 	ownerReady := owner != "" && memberReady(members[owner])
+	pending := ""
+	if owner != "" && !ownerReady {
+		pending = owner
+	}
 	switch {
 	case ownerReady:
 		pool.Status.Phase = inferencev1alpha1.ModelPoolPhaseReady
 		pool.Status.ResidentMember = owner
-		pool.Status.PendingMember = ""
 	case owner != "":
 		if swapping {
 			pool.Status.Phase = inferencev1alpha1.ModelPoolPhaseSwapping
 		} else {
 			pool.Status.Phase = inferencev1alpha1.ModelPoolPhasePending
 		}
-		pool.Status.PendingMember = owner
 	default:
 		pool.Status.Phase = inferencev1alpha1.ModelPoolPhasePending
 		pool.Status.ResidentMember = ""
-		pool.Status.PendingMember = ""
 	}
+	setPending(pool, pending, time.Now())
 
 	slotStatus := metav1.ConditionFalse
 	slotReason := "Swapping"

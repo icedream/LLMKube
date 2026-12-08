@@ -243,6 +243,15 @@ spec:
                   PendingMember is the member being loaded during a swap, or empty when the
                   pool is not mid-swap.
                 type: string
+              pendingSince:
+                description: |-
+                  PendingSince is when PendingMember was first recorded. The reconciler
+                  abandons a pending swap that has not produced a Ready member within
+                  spec.swapBudget plus a grace period, so a swap whose caller went away (a
+                  router restart, or a router that gave up at its own deadline) cannot hold
+                  the incumbent drained indefinitely.
+                format: date-time
+                type: string
               phase:
                 description: 'Phase is the pool lifecycle phase: Pending, Ready, Swapping,
                   or Degraded.'

@@ -168,7 +168,7 @@ func compileBudgetRules(budgets []Budget) []BudgetRule {
 func (p *Proxy) Mount(mux *http.ServeMux) {
 	mux.HandleFunc("POST /v1/chat/completions", p.handleCompletion("/v1/chat/completions"))
 	mux.HandleFunc("POST /v1/completions", p.handleCompletion("/v1/completions"))
-	mux.HandleFunc("POST /v1/embeddings", p.handleCompletion("/v1/embeddings"))
+	mux.HandleFunc("POST /v1/embeddings", p.handleCompletion(embeddingsPath))
 	mux.HandleFunc("POST /v1/rerank", p.handleCompletion("/v1/rerank"))
 	// The Anthropic Messages API carries model and stream where chat
 	// completions does, so the same handler places and streams it.
@@ -362,6 +362,18 @@ func (p *Proxy) handleCompletion(upstreamPath string) http.HandlerFunc {
 			return
 		}
 		defer func() { _ = resp.Body.Close() }()
+
+		// An embeddings request may ask for a narrower vector than the model
+		// produces (the OpenAI "dimensions" field). The width is taken from the
+		// response itself, so this needs no knowledge of the model and works for
+		// any backend that returns a float array.
+		if embeddingsPath == upstreamPath {
+			if truncateEmbeddingResponse(w, resp, embeddingDimensionsRequest(body), chosen.Name, p.logger) {
+				p.audit(features, decision, chosen, http.StatusBadRequest, "embedding_dimensions_rejected", elapsed, budgetAudit{})
+				p.observeRequest(&features, &decision, chosen, "embedding_dimensions_rejected", elapsed)
+				return
+			}
+		}
 
 		span.SetAttributes(
 			otelattribute.String("routing.backend.selected", chosen.Name),

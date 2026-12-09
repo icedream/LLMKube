@@ -270,6 +270,13 @@ type ModelPoolStatus struct {
 	// +optional
 	PendingMember string `json:"pendingMember,omitempty"`
 
+	// PendingSince is when PendingMember was recorded. A pending swap that
+	// produces no Ready member within spec.swapBudget plus a grace period is
+	// abandoned, so a target whose caller went away cannot hold the incumbent
+	// drained.
+	// +optional
+	PendingSince *metav1.Time `json:"pendingSince,omitempty"`
+
 	// ResidentIdleSince is when the resident non-default member was first
 	// observed idle under the "reclaim" or "reclaim-down" swap policy. It is
 	// cleared when the member serves a request again, when spec.default becomes

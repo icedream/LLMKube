@@ -116,6 +116,12 @@ func (r *ModelPoolReconciler) Reconcile(ctx context.Context, req ctrl.Request) (
 		return ctrl.Result{}, client.IgnoreNotFound(err)
 	}
 
+	// Before the owner is resolved, so a swap nobody is waiting for any more
+	// returns the slot to the resident.
+	if err := r.expireStalePending(ctx, pool); err != nil {
+		return ctrl.Result{}, err
+	}
+
 	// Resolve every member InferenceService. Missing references are a spec
 	// error the operator must fix. Autoscaled members are invalid too, and their
 	// HPA-owned replicas stay untouched. An invalid pool drains nothing, but
@@ -688,6 +694,32 @@ func reclaimAfterDuration(pool *inferencev1alpha1.ModelPool) time.Duration {
 	return defaultReclaimAfter
 }
 
+const (
+	// defaultSwapBudget mirrors the CRD default, for a pool written through the
+	// API with spec.swapBudget unset.
+	defaultSwapBudget = 300 * time.Second
+
+	// swapBudgetGrace is added before a pending swap is abandoned: the router
+	// gives up on spec.swapBudget itself, so the slot must not be reclaimed at the
+	// instant a load could still finish.
+	swapBudgetGrace = 30 * time.Second
+)
+
+// swapBudgetDuration is spec.swapBudget, or defaultSwapBudget when unset.
+func swapBudgetDuration(pool *inferencev1alpha1.ModelPool) time.Duration {
+	if pool.Spec.SwapBudget != nil && pool.Spec.SwapBudget.Duration > 0 {
+		return pool.Spec.SwapBudget.Duration
+	}
+	return defaultSwapBudget
+}
+
+// stampPendingSince restarts the pending clock. The caller sets PendingMember
+// first; the clock measures that swap, not the last reconcile.
+func stampPendingSince(pool *inferencev1alpha1.ModelPool) {
+	stamp := metav1.NewTime(time.Now())
+	pool.Status.PendingSince = &stamp
+}
+
 // ensureReplicas patches the member InferenceService's spec.replicas when it
 // differs from the desired value. The reconciler is the sole owner of a pooled
 // member's replica count; the proxy's scale-up is only the activation trigger.
@@ -711,6 +743,7 @@ func (r *ModelPoolReconciler) recordPendingOwner(ctx context.Context, pool *infe
 	}
 	recorded := pool.DeepCopy()
 	recorded.Status.PendingMember = owner
+	stampPendingSince(recorded)
 	if err := r.Status().Patch(ctx, recorded, client.MergeFrom(pool)); err != nil {
 		return fmt.Errorf("record pending owner %q: %w", owner, err)
 	}
@@ -806,6 +839,7 @@ func (r *ModelPoolReconciler) persistReactivation(
 	}
 	recorded := base.DeepCopy()
 	recorded.Status.PendingMember = ""
+	recorded.Status.PendingSince = nil
 	recorded.Status.ResidentIdleSince = nil
 	if err := r.Status().Patch(ctx, recorded, client.MergeFrom(base)); err != nil {
 		return fmt.Errorf("record re-activation of %q: %w", owner, err)
@@ -821,6 +855,34 @@ func memberNames(pool *inferencev1alpha1.ModelPool) []string {
 		names = append(names, m.InferenceServiceRef.Name)
 	}
 	return names
+}
+
+// expireStalePending abandons a pending swap that has produced no Ready member
+// within spec.swapBudget plus swapBudgetGrace, and hands the slot back to the
+// resident on the next pass. PendingMember outlives its caller: a router that
+// restarted or gave up at its own deadline leaves the pool loading a member
+// nothing is waiting for.
+func (r *ModelPoolReconciler) expireStalePending(ctx context.Context, pool *inferencev1alpha1.ModelPool) error {
+	pending := pool.Status.PendingMember
+	if pending == "" || pending == pool.Status.ResidentMember {
+		return nil
+	}
+	since := pool.Status.PendingSince
+	if since == nil {
+		recorded := pool.DeepCopy()
+		stampPendingSince(recorded)
+		return r.Status().Patch(ctx, recorded, client.MergeFrom(pool))
+	}
+	budget := swapBudgetDuration(pool) + swapBudgetGrace
+	if time.Since(since.Time) < budget {
+		return nil
+	}
+	logf.FromContext(ctx).Info("abandoning pending pool swap: no Ready target within the swap budget",
+		"pool", pool.Name, "pending", pending, "pendingSince", since.Time, "budget", budget.String())
+	recorded := pool.DeepCopy()
+	recorded.Status.PendingMember = ""
+	recorded.Status.PendingSince = nil
+	return r.Status().Patch(ctx, recorded, client.MergeFrom(pool))
 }
 
 // memberIdle reports whether a serving member has no in-flight requests, using
@@ -962,17 +1024,22 @@ func (r *ModelPoolReconciler) updateStatus(ctx context.Context, pool, before *in
 		pool.Status.Phase = inferencev1alpha1.ModelPoolPhaseReady
 		pool.Status.ResidentMember = owner
 		pool.Status.PendingMember = ""
+		pool.Status.PendingSince = nil
 	case owner != "":
 		if swapping {
 			pool.Status.Phase = inferencev1alpha1.ModelPoolPhaseSwapping
 		} else {
 			pool.Status.Phase = inferencev1alpha1.ModelPoolPhasePending
 		}
-		pool.Status.PendingMember = owner
+		if pool.Status.PendingMember != owner {
+			pool.Status.PendingMember = owner
+			stampPendingSince(pool)
+		}
 	default:
 		pool.Status.Phase = inferencev1alpha1.ModelPoolPhasePending
 		pool.Status.ResidentMember = ""
 		pool.Status.PendingMember = ""
+		pool.Status.PendingSince = nil
 	}
 
 	slotStatus := metav1.ConditionFalse

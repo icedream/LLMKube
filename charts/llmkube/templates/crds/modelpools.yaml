@@ -314,6 +314,14 @@ spec:
                   PendingMember is the member being loaded during a swap, or empty when the
                   pool is not mid-swap.
                 type: string
+              pendingSince:
+                description: |-
+                  PendingSince is when PendingMember was recorded. A pending swap that
+                  produces no Ready member within spec.swapBudget plus a grace period is
+                  abandoned, so a target whose caller went away cannot hold the incumbent
+                  drained.
+                format: date-time
+                type: string
               phase:
                 description: 'Phase is the pool lifecycle phase: Pending, Ready, Swapping,
                   or Degraded.'

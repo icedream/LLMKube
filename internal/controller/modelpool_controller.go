@@ -353,16 +353,20 @@ func resolveSlotOwner(pool *inferencev1alpha1.ModelPool, members map[string]*inf
 
 	// A resident that left spec.members takes its residency with it: the pool
 	// no longer resolves it, so members[resident] would be nil downstream, and
-	// the slot resolves the way a cold pool resolves it (#2309).
-	if _, ok := members[resident]; !ok && resident != "" {
+	// the slot resolves the way a cold pool resolves it (#2309). A suspended
+	// resident cannot hold the slot either: its workload is held at zero, so
+	// keeping it here would shadow the spec.default fallback below.
+	if resident != "" && !selectableMember(members, resident) {
 		resident = ""
 	}
 
-	// requested = members currently scaled up, in declaration order.
+	// requested = members currently scaled up, in declaration order. A suspended
+	// member is skipped even at replicas 1: its own controller keeps the workload
+	// at zero, so that replica count is not an activation.
 	var requested []string
 	for _, m := range pool.Spec.Members {
 		name := m.InferenceServiceRef.Name
-		if isvc, ok := members[name]; ok && replicasOf(isvc) >= 1 {
+		if isvc, ok := members[name]; ok && replicasOf(isvc) >= 1 && !memberSuspended(isvc) {
 			requested = append(requested, name)
 		}
 	}
@@ -387,13 +391,13 @@ func resolveSlotOwner(pool *inferencev1alpha1.ModelPool, members map[string]*inf
 			return target
 		}
 		if pending != "" {
-			if _, ok := members[pending]; ok {
+			if selectableMember(members, pending) {
 				return pending
 			}
 		}
 		if len(requested) == 0 {
 			if def := pool.Spec.Default; def != "" {
-				if _, ok := members[def]; ok {
+				if selectableMember(members, def) {
 					return def
 				}
 			}
@@ -429,12 +433,17 @@ func resolveSlotOwner(pool *inferencev1alpha1.ModelPool, members map[string]*inf
 	}
 	// No fresh activation. Continue an in-progress swap (the pending owner is
 	// held at zero during the incumbent drain), else keep the resident.
-	if pending != "" {
-		if _, ok := members[pending]; ok {
-			return pending
-		}
+	if pending != "" && selectableMember(members, pending) {
+		return pending
 	}
 	return resident
+}
+
+// selectableMember reports whether name resolves to a member the pool may make
+// the slot owner: present and not parked.
+func selectableMember(members map[string]*inferencev1alpha1.InferenceService, name string) bool {
+	isvc, ok := members[name]
+	return ok && !memberSuspended(isvc)
 }
 
 // routerReplicaManagers are the field managers of the router-proxy's
@@ -1252,4 +1261,10 @@ func replicasOf(isvc *inferencev1alpha1.InferenceService) int32 {
 // memberReady reports whether a member InferenceService is serving.
 func memberReady(isvc *inferencev1alpha1.InferenceService) bool {
 	return isvc != nil && isvc.Status.Phase == PhaseReady
+}
+
+// memberSuspended reports whether a member is parked. A suspended member can
+// never report Ready, so it must not be chosen as the slot owner.
+func memberSuspended(isvc *inferencev1alpha1.InferenceService) bool {
+	return isvc != nil && isvc.Spec.Suspend
 }

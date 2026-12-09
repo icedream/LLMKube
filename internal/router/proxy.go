@@ -448,6 +448,16 @@ func (p *Proxy) handleCompletion(upstreamPath string) http.HandlerFunc {
 		}
 		defer func() { _ = resp.Body.Close() }()
 
+		// An embeddings request may ask for a narrower vector than the model
+		// produces. The width comes from the response itself.
+		if upstreamPath == embeddingsPath {
+			if truncateEmbeddingResponse(w, resp, embeddingDimensionsRequest(body), chosen.Name, p.logger) {
+				p.audit(features, decision, chosen, http.StatusBadRequest, "embedding_dimensions_rejected", elapsed, budgetAudit{})
+				p.observeRequest(&features, &decision, chosen, "embedding_dimensions_rejected", elapsed)
+				return
+			}
+		}
+
 		// A shadow rule mirrors the request to its other backends now that
 		// one has answered the client. The copies run on their own and
 		// never delay or change this response.

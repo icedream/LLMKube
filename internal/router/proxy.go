@@ -55,6 +55,8 @@ type Proxy struct {
 	randN randInt64N
 	// shadows runs the copies a shadow rule mirrors to its other backends.
 	shadows *shadower
+	// details is the scraper's cache of backend self-reports, nil until wired.
+	details *detailsCache
 	// budgetGauge runs observeBudgets off the request path, at most once per
 	// budgetGaugeInterval and always after the last budgeted request.
 	budgetGauge *gaugePublisher
@@ -103,6 +105,10 @@ func WithDispatcherOptions(opts ...DispatcherOption) ProxyOption {
 // Dispatcher returns the proxy's dispatcher, so the endpoint watcher can feed
 // it live endpoint sets.
 func (p *Proxy) Dispatcher() *Dispatcher { return p.disp }
+
+// SetDetailsCache attaches the scraper's cache; without one the listing
+// reports only what the controller declared.
+func (p *Proxy) SetDetailsCache(c *detailsCache) { p.details = c }
 
 // WithRouterName sets the router name used in metric labels. Defaults to
 // "default" when omitted.
@@ -264,24 +270,10 @@ func (p *Proxy) handleReady(w http.ResponseWriter, _ *http.Request) {
 // every backend in the config under its published id (DisplayName, else
 // Name), the id BackendNameMatch resolves. A cloud backend's upstream
 // Model is not listed: a client that sent it would not reach that backend
-// (#2256). A backend's ModelInfo adds context_length and an OpenRouter-style
-// architecture block, which clients read to decide what to send.
+// (#2256).
 func (p *Proxy) handleModels(w http.ResponseWriter, _ *http.Request) {
-	type architecture struct {
-		Modality         string   `json:"modality"`
-		InputModalities  []string `json:"input_modalities"`
-		OutputModalities []string `json:"output_modalities"`
-	}
-	type model struct {
-		ID            string        `json:"id"`
-		Object        string        `json:"object"`
-		Created       int64         `json:"created"`
-		OwnedBy       string        `json:"owned_by"`
-		ContextLength int64         `json:"context_length,omitempty"`
-		Architecture  *architecture `json:"architecture,omitempty"`
-	}
 	now := time.Now().Unix()
-	models := make([]model, 0, len(p.cfg.Backends))
+	models := make([]modelEntry, 0, len(p.cfg.Backends))
 	for i := range p.cfg.Backends {
 		b := &p.cfg.Backends[i]
 		if b.Hidden {
@@ -291,18 +283,12 @@ func (p *Proxy) handleModels(w http.ResponseWriter, _ *http.Request) {
 		if b.Provider != "" {
 			owned = b.Provider
 		}
-		m := model{ID: publishedID(b), Object: "model", Created: now, OwnedBy: owned}
-		if info := b.ModelInfo; info != nil {
-			m.ContextLength = info.ContextLength
-			if in, out := info.InputModalities, info.OutputModalities; len(in) > 0 && len(out) > 0 {
-				m.Architecture = &architecture{
-					Modality:         strings.Join(in, "+") + "->" + strings.Join(out, "+"),
-					InputModalities:  in,
-					OutputModalities: out,
-				}
-			}
+		var live discovered
+		hasLive := false
+		if p.details != nil {
+			live, hasLive = p.details.get(b.Name)
 		}
-		models = append(models, m)
+		models = append(models, buildModelEntry(b, publishedID(b), owned, now, live, hasLive))
 	}
 	body, _ := json.Marshal(map[string]any{"object": "list", "data": models})
 	w.Header().Set("Content-Type", "application/json")

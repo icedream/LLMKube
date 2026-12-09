@@ -196,6 +196,14 @@ func main() {
 		logger.Info("engine metrics scraper started")
 	}
 
+	// Local backends answer their own /v1/models, which fills the fields a
+	// declaration leaves unset. A parked engine simply has nothing to add.
+	if scraper, cache := router.NewDetailsScraper(cfg, proxy.Dispatcher(), logger); scraper.HasTargets() {
+		proxy.SetDetailsCache(cache)
+		go scraper.Start(baseCtx)
+		logger.Info("model details scraper started")
+	}
+
 	// LoadAware backends: release prefill counts whose response never started.
 	if cfg.HasLoadAware() {
 		go proxy.Dispatcher().RunPrefillJanitor(baseCtx, 30*time.Second)

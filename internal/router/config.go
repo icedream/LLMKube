@@ -297,6 +297,7 @@ type ModelInfo struct {
 	InputModalities  []string `json:"inputModalities,omitempty"`
 	OutputModalities []string `json:"outputModalities,omitempty"`
 	ContextLength    int64    `json:"contextLength,omitempty"`
+	ReasoningLevels  []string `json:"reasoningLevels,omitempty"`
 }
 
 // BackendPool carries the ModelPool membership a pooled backend belongs to.

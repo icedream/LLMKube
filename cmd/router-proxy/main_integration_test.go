@@ -64,9 +64,13 @@ func TestRouterProxyBinarySmoke(t *testing.T) {
 	}
 
 	// Stand up a fake upstream backend that the proxy will dispatch to.
+	// Only requests that carry work are counted: the details scraper reads
+	// /v1/models in the background.
 	upstreamHits := 0
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		upstreamHits++
+		if r.Method != http.MethodGet {
+			upstreamHits++
+		}
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = io.WriteString(w, `{"choices":[{"message":{"content":"smoke ok"}}]}`)
 	}))

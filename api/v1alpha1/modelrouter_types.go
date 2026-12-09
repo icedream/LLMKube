@@ -374,6 +374,14 @@ type RouterBackendModelInfo struct {
 	// +kubebuilder:validation:Minimum=1
 	// +optional
 	ContextLength *int64 `json:"contextLength,omitempty"`
+
+	// ReasoningLevels are the thinking levels this model accepts, in its own
+	// vocabulary. Publishing any level also publishes the "reasoning"
+	// capability.
+	// +kubebuilder:validation:MaxItems=8
+	// +listType=set
+	// +optional
+	ReasoningLevels []string `json:"reasoningLevels,omitempty"`
 }
 
 // ExternalProvider describes an upstream LLM API outside the cluster.

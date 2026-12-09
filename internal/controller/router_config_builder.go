@@ -722,6 +722,7 @@ func (r *ModelRouterReconciler) compileModelInfo(
 	out := &router.ModelInfo{
 		InputModalities:  append([]string(nil), m.InputModalities...),
 		OutputModalities: append([]string(nil), m.OutputModalities...),
+		ReasoningLevels:  append([]string(nil), m.ReasoningLevels...),
 	}
 	if m.ContextLength != nil {
 		out.ContextLength = *m.ContextLength

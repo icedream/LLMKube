@@ -561,6 +561,16 @@ spec:
                           maxItems: 5
                           type: array
                           x-kubernetes-list-type: set
+                        reasoningLevels:
+                          description: |-
+                            ReasoningLevels are the thinking levels this model accepts, in its own
+                            vocabulary. Publishing any level also publishes the "reasoning"
+                            capability.
+                          items:
+                            type: string
+                          maxItems: 8
+                          type: array
+                          x-kubernetes-list-type: set
                       type: object
                     name:
                       description: |-

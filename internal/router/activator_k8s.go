@@ -107,3 +107,11 @@ func (k *kubeMemberController) Phase(ctx context.Context, namespace, isvc string
 	}
 	return cur.Status.Phase, nil
 }
+
+func (k *kubeMemberController) Suspended(ctx context.Context, namespace, isvc string) (bool, error) {
+	cur := &inferencev1alpha1.InferenceService{}
+	if err := k.client.Get(ctx, types.NamespacedName{Namespace: namespace, Name: isvc}, cur); err != nil {
+		return false, fmt.Errorf("get member %s/%s: %w", namespace, isvc, err)
+	}
+	return cur.Spec.Suspend, nil
+}

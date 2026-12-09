@@ -63,6 +63,10 @@ type MemberController interface {
 	// Phase returns the member InferenceService's current status.phase, used to
 	// seed which member is resident on a cold proxy start.
 	Phase(ctx context.Context, namespace, isvc string) (string, error)
+
+	// Suspended reports whether the member is parked by spec.suspend. A parked
+	// member never becomes resident, so activating one can only time out.
+	Suspended(ctx context.Context, namespace, isvc string) (bool, error)
 }
 
 // Activator owns the cross-pod sticky swap policy for every ModelPool the proxy
@@ -392,7 +396,16 @@ func (a *Activator) startSwap(pr *poolRuntime, incumbent, target string, holdSta
 	go func() {
 		defer cancel()
 		swapStart := time.Now()
-		err := a.ctrl.Activate(swapCtx, pr.namespace, target)
+
+		suspended, err := a.ctrl.Suspended(swapCtx, pr.namespace, target)
+		if err != nil {
+			err = fmt.Errorf("check suspended for %s: %w", target, err)
+		} else if suspended {
+			err = fmt.Errorf("member %s is suspended; cannot activate", target)
+		}
+		if err == nil {
+			err = a.ctrl.Activate(swapCtx, pr.namespace, target)
+		}
 		if err == nil {
 			err = a.ctrl.WaitReady(swapCtx, pr.namespace, target)
 		}

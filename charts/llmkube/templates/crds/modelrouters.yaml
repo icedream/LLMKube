@@ -551,6 +551,40 @@ spec:
                           maxItems: 5
                           type: array
                           x-kubernetes-list-type: set
+                        lora:
+                          description: |-
+                            Lora publishes the adapter selections this backend accepts, so a client
+                            can offer them per session. It is declared here because a pooled member
+                            is parked when a client reads the model list, and the parked engine has
+                            no way to report its own --lora-tag values.
+                          properties:
+                            default:
+                              description: Default is the selection a request that
+                                names none runs under.
+                              maxLength: 64
+                              type: string
+                            tags:
+                              description: Tags are the adapter names the engine loaded,
+                                one per --lora file.
+                              items:
+                                maxLength: 32
+                                minLength: 1
+                                type: string
+                              maxItems: 16
+                              type: array
+                              x-kubernetes-list-type: set
+                            variants:
+                              description: |-
+                                Variants are the selections worth offering as model entries, most useful
+                                first. Omitted means the proxy offers each tag on its own and "none".
+                              items:
+                                maxLength: 64
+                                minLength: 1
+                                type: string
+                              maxItems: 32
+                              type: array
+                              x-kubernetes-list-type: set
+                          type: object
                         outputModalities:
                           description: OutputModalities the model produces. Defaults
                             to ["text"].

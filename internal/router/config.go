@@ -294,10 +294,20 @@ type TokenCost struct {
 // ModelRouter.spec.backends[].modelInfo. The controller fills both modality
 // lists, so the proxy publishes them as they are.
 type ModelInfo struct {
-	InputModalities  []string `json:"inputModalities,omitempty"`
-	OutputModalities []string `json:"outputModalities,omitempty"`
-	ContextLength    int64    `json:"contextLength,omitempty"`
-	ReasoningLevels  []string `json:"reasoningLevels,omitempty"`
+	InputModalities  []string       `json:"inputModalities,omitempty"`
+	OutputModalities []string       `json:"outputModalities,omitempty"`
+	ContextLength    int64          `json:"contextLength,omitempty"`
+	ReasoningLevels  []string       `json:"reasoningLevels,omitempty"`
+	Lora             *ModelInfoLora `json:"lora,omitempty"`
+}
+
+// ModelInfoLora is the adapter metadata a backend publishes on /v1/models:
+// the tags it loaded, the selections worth offering, and the one a request that
+// names none runs under.
+type ModelInfoLora struct {
+	Tags     []string `json:"tags,omitempty"`
+	Variants []string `json:"variants,omitempty"`
+	Default  string   `json:"default,omitempty"`
 }
 
 // BackendPool carries the ModelPool membership a pooled backend belongs to.

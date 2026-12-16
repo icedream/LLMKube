@@ -701,6 +701,35 @@ func translateTokenCost(c *inferencev1alpha1.TokenCost) *router.TokenCost {
 // capabilities list vision while its modelInfo.inputModalities leave out image.
 const modelRouterReasonModelInfoMismatch = "ModelInfoMismatch"
 
+// loraSelectionOutsideTags names the first selection in a declared lora block
+// that cannot be built from its tags: a variant or default naming a token that
+// is neither a tag nor "all"/"none". The block is published as declared, since
+// the engine is the one that validates a selection, but a typo here would
+// otherwise surface as a failing request in whichever client offers it.
+func loraSelectionOutsideTags(l *inferencev1alpha1.RouterBackendModelInfoLora) (string, bool) {
+	valid := func(selection string) bool {
+		for _, token := range strings.Split(selection, ",") {
+			token = strings.TrimSpace(token)
+			if token == "all" || token == "none" {
+				continue
+			}
+			if token == "" || !slices.Contains(l.Tags, token) {
+				return false
+			}
+		}
+		return true
+	}
+	for _, v := range l.Variants {
+		if !valid(v) {
+			return v, true
+		}
+	}
+	if l.Default != "" && !valid(l.Default) {
+		return l.Default, true
+	}
+	return "", false
+}
+
 // compileModelInfo translates a backend's modelInfo for /v1/models (#2248).
 // Only a backend that declares modelInfo publishes anything, so a router
 // without it keeps its config hash and its proxy does not roll. Fields left
@@ -723,6 +752,18 @@ func (r *ModelRouterReconciler) compileModelInfo(
 		InputModalities:  append([]string(nil), m.InputModalities...),
 		OutputModalities: append([]string(nil), m.OutputModalities...),
 		ReasoningLevels:  append([]string(nil), m.ReasoningLevels...),
+	}
+	if m.Lora != nil {
+		out.Lora = &router.ModelInfoLora{
+			Tags:     append([]string(nil), m.Lora.Tags...),
+			Variants: append([]string(nil), m.Lora.Variants...),
+			Default:  m.Lora.Default,
+		}
+		if bad, outside := loraSelectionOutsideTags(m.Lora); outside && r.Recorder != nil {
+			r.Recorder.Eventf(mr, nil, corev1.EventTypeWarning, modelRouterReasonModelInfoMismatch, "Reconcile",
+				"backend %q declares the lora selection %q, which names no tag of its own (%v); /v1/models publishes it as declared and the engine refuses it",
+				b.Name, bad, m.Lora.Tags)
+		}
 	}
 	if m.ContextLength != nil {
 		out.ContextLength = *m.ContextLength

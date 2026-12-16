@@ -280,6 +280,103 @@ func TestProxyModelsReasoningCapabilityWithoutLevels(t *testing.T) {
 	}
 }
 
+// publishedLora reads params.lora out of a published entry; nil when the entry
+// names no adapters.
+func publishedLora(t *testing.T, entry map[string]any) map[string]any {
+	t.Helper()
+	params, _ := entry["params"].(map[string]any)
+	if params == nil {
+		return nil
+	}
+	block, _ := params["lora"].(map[string]any)
+	return block
+}
+
+// Adapter selections reach the model list from either side: an operator
+// declares them so a parked member still answers, a running engine reports the
+// tags it loaded, and the declaration wins when both exist. With neither the
+// proxy publishes no adapter block and no capability.
+func TestProxyModelsPublishLora(t *testing.T) {
+	cases := []struct {
+		name     string
+		declared *ModelInfoLora
+		live     *discovered
+		wantTags []string
+	}{
+		{
+			name:     "declared only",
+			declared: &ModelInfoLora{Tags: []string{"pi", "p3", "cyber"}, Default: "pi,p3"},
+			wantTags: []string{"pi", "p3", "cyber"},
+		},
+		{
+			name:     "discovered only",
+			live:     &discovered{LoraTags: []string{"pi", "p3", "cyber"}, LoraDefault: "pi,p3"},
+			wantTags: []string{"pi", "p3", "cyber"},
+		},
+		{
+			name:     "declared and discovered",
+			declared: &ModelInfoLora{Tags: []string{"pi", "p3"}},
+			live:     &discovered{LoraTags: []string{"pi", "p3", "cyber"}},
+			wantTags: []string{"pi", "p3"},
+		},
+		{name: "neither"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newProxyHarness(t)
+			if tc.declared != nil {
+				h.cfg.Backends[0].ModelInfo = &ModelInfo{Lora: tc.declared}
+			}
+			if tc.live != nil {
+				cache := newDetailsCache()
+				tc.live.At = cache.nowF()
+				cache.store("local-qwen", *tc.live)
+				h.proxy.SetDetailsCache(cache)
+			}
+
+			entry := entryByID(modelsList(t, h), "local-qwen")
+			if entry == nil {
+				t.Fatal("local-qwen missing from /v1/models")
+			}
+			block := publishedLora(t, entry)
+			if got := stringList(block["supported"]); !slices.Equal(got, tc.wantTags) {
+				t.Errorf("params.lora.supported = %v, want %v", got, tc.wantTags)
+			}
+			wantCaps := []string{"lora"}
+			if len(tc.wantTags) == 0 {
+				wantCaps = nil
+			}
+			if got := stringList(entry["capabilities"]); !slices.Equal(got, wantCaps) {
+				t.Errorf("capabilities = %v, want %v", got, wantCaps)
+			}
+		})
+	}
+}
+
+// The declared block carries what a client offers per session: the tags, the
+// selections worth listing and the default a request that names none runs
+// under. An engine's self-report names no variants, so the block carries only
+// what it reported.
+func TestProxyModelsDeclaredLoraBlock(t *testing.T) {
+	h := newProxyHarness(t)
+	h.cfg.Backends[0].ModelInfo = &ModelInfo{Lora: &ModelInfoLora{
+		Tags:     []string{"pi", "p3", "cyber"},
+		Variants: []string{"none", "pi", "cyber", "pi,cyber", "all"},
+		Default:  "pi,p3",
+	}}
+
+	block := publishedLora(t, entryByID(modelsList(t, h), "local-qwen"))
+	if block == nil {
+		t.Fatal("no params.lora published for a declared block")
+	}
+	if got := stringList(block["variants"]); !slices.Equal(got, []string{"none", "pi", "cyber", "pi,cyber", "all"}) {
+		t.Errorf("params.lora.variants = %v, want the declared five", got)
+	}
+	if got := block["default"]; got != "pi,p3" {
+		t.Errorf("params.lora.default = %v, want pi,p3", got)
+	}
+}
+
 // A self-report stops being usable once the engine has been silent long enough
 // that it could have been replaced by one configured differently.
 func TestDiscoveredDetailsExpire(t *testing.T) {
@@ -291,9 +388,10 @@ func TestDiscoveredDetailsExpire(t *testing.T) {
 }
 
 // strataListing is what a running Strata answers on /v1/models: the id, its
-// alias, the context window under meta.n_ctx, the modalities, and the thinking
-// levels it accepts under params.reasoning.supported.
-const strataListing = `{"object":"list","data":[{"id":"qwen3.8-flash-next-iq3_s","object":"model","status":{"value":"loaded"},"meta":{"n_ctx":393216},"architecture":{"input_modalities":["text","image"],"output_modalities":["text"]},"capabilities":["long-context","vision","tools","reasoning"],"params":{"reasoning":{"supported":["none","low","medium","xhigh"]}},"aliases":["qfn-alias"]},{"id":"qfn-alias","object":"model","alias_of":"qwen3.8-flash-next-iq3_s"}]}`
+// alias, the context window under meta.n_ctx, the modalities, the thinking
+// levels it accepts under params.reasoning.supported, and the adapters it
+// loaded under params.lora.supported.
+const strataListing = `{"object":"list","data":[{"id":"qwen3.8-flash-next-iq3_s","object":"model","status":{"value":"loaded"},"meta":{"n_ctx":393216},"architecture":{"input_modalities":["text","image"],"output_modalities":["text"]},"capabilities":["long-context","vision","tools","reasoning"],"params":{"reasoning":{"supported":["none","low","medium","xhigh"]},"lora":{"supported":["pi","p3"],"default":"pi,p3"}},"aliases":["qfn-alias"]},{"id":"qfn-alias","object":"model","alias_of":"qwen3.8-flash-next-iq3_s"}]}`
 
 func TestDetailsScraperRecordsSelfReport(t *testing.T) {
 	engine := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -328,6 +426,12 @@ func TestDetailsScraperRecordsSelfReport(t *testing.T) {
 	}
 	if !d.ReasoningCapability {
 		t.Error("the engine listed the reasoning capability and it was not recorded")
+	}
+	if !slices.Equal(d.LoraTags, []string{"pi", "p3"}) {
+		t.Errorf("lora tags = %v, want the two the engine loaded", d.LoraTags)
+	}
+	if d.LoraDefault != "pi,p3" {
+		t.Errorf("lora default = %q, want pi,p3", d.LoraDefault)
 	}
 }
 

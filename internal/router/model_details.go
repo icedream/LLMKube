@@ -30,6 +30,9 @@ import (
 // reasoningCapability marks a backend that takes a thinking level.
 const reasoningCapability = "reasoning"
 
+// loraCapability marks a backend that takes an adapter selection.
+const loraCapability = "lora"
+
 const (
 	// detailsInterval is the self-report poll interval. Declared modelInfo needs
 	// no polling, so this only has to beat a pod replacement.
@@ -54,7 +57,14 @@ type discovered struct {
 	// rather than inventing a vocabulary for it.
 	ReasoningLevels     []string
 	ReasoningCapability bool
-	At                  time.Time
+	// LoraTags names the adapters the backend loaded (its --lora-tag values),
+	// LoraVariants the selections it suggests offering, and LoraDefault the
+	// selection a request that names none runs under. An engine that loaded no
+	// adapter reports none of it.
+	LoraTags     []string
+	LoraVariants []string
+	LoraDefault  string
+	At           time.Time
 }
 
 // detailsCache holds the last self-report of each backend, keyed by backend
@@ -194,6 +204,11 @@ func (s *DetailsScraper) poll(ctx context.Context, b *Backend) (discovered, bool
 	if entry.Params.Reasoning != nil {
 		d.ReasoningLevels = append([]string(nil), entry.Params.Reasoning.Supported...)
 	}
+	if entry.Params.Lora != nil {
+		d.LoraTags = append([]string(nil), entry.Params.Lora.Supported...)
+		d.LoraVariants = append([]string(nil), entry.Params.Lora.Variants...)
+		d.LoraDefault = entry.Params.Lora.Default
+	}
 	for _, c := range entry.Capabilities {
 		if c == reasoningCapability {
 			d.ReasoningCapability = true
@@ -228,6 +243,11 @@ type detailsEntry struct {
 		Reasoning *struct {
 			Supported []string `json:"supported"`
 		} `json:"reasoning"`
+		Lora *struct {
+			Supported []string `json:"supported"`
+			Variants  []string `json:"variants"`
+			Default   string   `json:"default"`
+		} `json:"lora"`
 	} `json:"params"`
 }
 
@@ -291,6 +311,8 @@ func buildModelEntry(b *Backend, id, ownedBy string, now int64, live discovered,
 	}
 	var ctxLen int64
 	var inputs, outputs, levels []string
+	var loraTags, loraVariants []string
+	var loraDefault string
 	// Declared values win: a pooled member is parked when a client reads this,
 	// and only a running engine can fill what the declaration leaves unset.
 	if b.ModelInfo != nil {
@@ -298,6 +320,11 @@ func buildModelEntry(b *Backend, id, ownedBy string, now int64, live discovered,
 		inputs = append(inputs, b.ModelInfo.InputModalities...)
 		outputs = append(outputs, b.ModelInfo.OutputModalities...)
 		levels = append(levels, b.ModelInfo.ReasoningLevels...)
+		if b.ModelInfo.Lora != nil {
+			loraTags = append(loraTags, b.ModelInfo.Lora.Tags...)
+			loraVariants = append(loraVariants, b.ModelInfo.Lora.Variants...)
+			loraDefault = b.ModelInfo.Lora.Default
+		}
 	}
 	if hasLive {
 		if ctxLen == 0 && live.ContextLength > 0 {
@@ -312,13 +339,37 @@ func buildModelEntry(b *Backend, id, ownedBy string, now int64, live discovered,
 		if len(levels) == 0 {
 			levels = append(levels, live.ReasoningLevels...)
 		}
+		if len(loraTags) == 0 {
+			loraTags = append(loraTags, live.LoraTags...)
+		}
+		if len(loraVariants) == 0 {
+			loraVariants = append(loraVariants, live.LoraVariants...)
+		}
+		if loraDefault == "" {
+			loraDefault = live.LoraDefault
+		}
 		if live.ReasoningCapability {
 			e.Capabilities = addCapability(e.Capabilities, reasoningCapability)
 		}
 	}
+	e.Params = map[string]any{}
 	if len(levels) > 0 {
-		e.Params = map[string]any{"reasoning": map[string]any{"supported": levels}}
+		e.Params["reasoning"] = map[string]any{"supported": levels}
 		e.Capabilities = addCapability(e.Capabilities, reasoningCapability)
+	}
+	if len(loraTags) > 0 {
+		lora := map[string]any{"supported": loraTags}
+		if len(loraVariants) > 0 {
+			lora["variants"] = loraVariants
+		}
+		if loraDefault != "" {
+			lora["default"] = loraDefault
+		}
+		e.Params["lora"] = lora
+		e.Capabilities = addCapability(e.Capabilities, loraCapability)
+	}
+	if len(e.Params) == 0 {
+		e.Params = nil
 	}
 	if ctxLen > 0 {
 		e.ContextLength = ctxLen

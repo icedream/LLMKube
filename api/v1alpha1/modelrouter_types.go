@@ -382,6 +382,41 @@ type RouterBackendModelInfo struct {
 	// +listType=set
 	// +optional
 	ReasoningLevels []string `json:"reasoningLevels,omitempty"`
+
+	// Lora publishes the adapter selections this backend accepts, so a client
+	// can offer them per session. It is declared here because a pooled member
+	// is parked when a client reads the model list, and the parked engine has
+	// no way to report its own --lora-tag values.
+	// +optional
+	Lora *RouterBackendModelInfoLora `json:"lora,omitempty"`
+}
+
+// RouterBackendModelInfoLora names the adapters a backend loaded and the
+// selections /v1/models offers for it. A selection is what the engine's
+// request field takes: a tag, a comma list of tags, "all" or "none".
+// Publishing any of it also publishes the "lora" capability.
+type RouterBackendModelInfoLora struct {
+	// Tags are the adapter names the engine loaded, one per --lora file.
+	// +kubebuilder:validation:MaxItems=16
+	// +kubebuilder:validation:items:MinLength=1
+	// +kubebuilder:validation:items:MaxLength=32
+	// +listType=set
+	// +optional
+	Tags []string `json:"tags,omitempty"`
+
+	// Variants are the selections worth offering as model entries, most useful
+	// first. Omitted means the proxy offers each tag on its own and "none".
+	// +kubebuilder:validation:MaxItems=32
+	// +kubebuilder:validation:items:MinLength=1
+	// +kubebuilder:validation:items:MaxLength=64
+	// +listType=set
+	// +optional
+	Variants []string `json:"variants,omitempty"`
+
+	// Default is the selection a request that names none runs under.
+	// +kubebuilder:validation:MaxLength=64
+	// +optional
+	Default string `json:"default,omitempty"`
 }
 
 // ExternalProvider describes an upstream LLM API outside the cluster.

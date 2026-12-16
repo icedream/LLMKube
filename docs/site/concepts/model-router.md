@@ -279,6 +279,27 @@ That backend's entry then carries `"context_length"` and an OpenRouter-style `ar
 
 A value you set wins. If `inputModalities` leaves out `image` while `capabilities` lists `vision`, the controller records a `ModelInfoMismatch` warning event, and `/v1/models` publishes `inputModalities`. A backend without `modelInfo` publishes the bare entry, as before.
 
+A backend that loads LoRA adapters declares them under `modelInfo.lora`, so clients can offer the
+selections to their users per session:
+
+```yaml
+      modelInfo:
+        lora:
+          tags: [pi, p3, cyber]
+          variants: ["none", pi, p3, cyber, "pi,cyber", "p3,cyber", all]
+          default: "pi,p3"
+```
+
+Its entry then carries `"params": {"lora": {"supported": ["pi","p3","cyber"], "variants": [...],
+"default": "pi,p3"}}` and the `lora` capability, and clients that read the listing (a discovery
+extension, a generated config) can offer one model per selection. A selection is whatever the
+engine's request field takes: a tag, a comma list of tags, `all`, or `none`. `variants` lists the
+ones worth offering, most useful first; leave it out and clients offer each tag on its own plus
+`none`. A running engine that reports its own `params.lora` fills whatever the declaration leaves
+out, so a Strata member needs no declaration while it is up, and the declaration is what a parked
+member answers with. A variant or default that names no tag of the backend records a `ModelInfoMismatch`
+event, since the engine is the one that refuses it.
+
 The router doesn't enforce `modelInfo`, so keep it in step with what the backend serves: a vLLM backend started with `--limit-mm-per-prompt '{"image":0}'` rejects images whatever the list says. `modelInfo` applies to the Proxy data plane only. The Gateway and AgentGateway data planes ignore it, and AgentGateway answers `/v1/models` itself.
 
 ## Rewriting the model sent to a backend
